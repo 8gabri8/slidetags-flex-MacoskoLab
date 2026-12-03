@@ -12,17 +12,20 @@ The sample sheet is the one you run Cumulus (Cell Ranger) with, plus 4 columns:
     cellranger_output_dir  Cumulus output_directory (Cell Ranger results are in <this>/<Link>)
     slidetags_output_dir   results are written to <this>/<Link>_<sb_index>/
 It also uses Cumulus' Link, Flowcell (folder with the FASTQs, spatial ones included) and AuxFile
-(the Flex sample table: sample_id = the sections; optional column spatial_tag, see below).
+(the Flex sample table: sample_id = the sections; optional column spatial_probe_barcode_ids, below).
 
-Section tag: the oligo that links a section's spatial beads to the 10x gel bead carries a tag, so
-every spatial read says which section it comes from (read 2 of the spatial library). By default a
-section's tag is its Flex probe barcode, taken from its Cell Ranger barcodes (GEM barcode + probe
-barcode). If you used another sequence, put it in the AuxFile column spatial_tag.
+Two Flex adapters per section (see WORKFLOW.md):
+    adapter 1  on the RNA probes (probe_barcode_ids). It is in the GEX library: Cell Ranger uses it.
+    adapter 2  pre-loaded on the puck (spatial_probe_barcode_ids). It is in the spatial library:
+               read 2 of every spatial read carries it, so it says which section the read comes from.
+spatial_probe_barcode_ids can be a well (looked up in flex_barcodes.csv, e.g. A-F04) or a sequence.
+Empty (or no such column) = one-adapter design: the section's spatial reads carry adapter 1, its
+probe barcode, which is read from the Cell Ranger barcodes (GEM barcode + probe barcode).
 
 Every line is processed on its own (--line N, one Terra job per line):
     STEP 1  download the AuxFile, the pucks, the Cell Ranger barcodes, the spatial FASTQs
     STEP 2  load the pucks
-    STEP 3  load the nuclei Cell Ranger called, and each section's tag
+    STEP 3  load the nuclei Cell Ranger called, and each section's adapters (which one tags the spatial reads)
     STEP 4  read the spatial FASTQs, keep the good reads, count them per (section, cell barcode, UMI, bead)
     for each section:
     STEP 5  give each nucleus its spatial UMIs
@@ -46,6 +49,7 @@ import gzip
 import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -74,6 +78,9 @@ BEAD_TYPES = {
 }
 PART1_LENGTH = {"V10": 8, "V17": 9, "V19": 9, "V15": 8, "V16": 9}
 
+# Flex barcode table (well,sequence), shipped with the scripts (in the Docker image: /opt/flex_barcodes.csv)
+FLEX_BARCODES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flex_barcodes.csv")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -83,6 +90,7 @@ def main():
     parser.add_argument("--list-sections", action="store_true", help="print the sections of the sheet and stop (for the WDL)")
     parser.add_argument("--summarize", metavar="SECTION", help="only make the summary of this section (steps 8-9)")
     parser.add_argument("--barcode-length", default="auto", help="Cell Ranger barcode length without -1: auto, 16, 26, ...")
+    parser.add_argument("--barcode-table", default=FLEX_BARCODES, help="Flex barcode table: well,sequence (default: flex_barcodes.csv next to this script)")
     parser.add_argument("--knn", type=int, default=36, help="eps = median distance from a bead to its knn-th nearest bead")
     parser.add_argument("--cmes", type=float, default=10.0, help="clusters closer than eps*cmes count as one (0 = never)")
     parser.add_argument("--cores", type=int, default=os.cpu_count())
@@ -142,7 +150,7 @@ def run_line(line, args):
 
     # STEP 1 - download the inputs of this line
     step("STEP 1: downloading")
-    sections = read_auxfile(download(line["AuxFile"], work)[0])  # {section: spatial_tag or ""}
+    sections = read_auxfile(download(line["AuxFile"], work)[0])  # {section: {"adapter1": well, "adapter2": well/sequence/""}}
     pucks = dict(pair.strip().split("=", 1) for pair in line["pucks"].split(";") if pair.strip())
     missing = [s for s in sections if s not in pucks]
     if missing:
@@ -159,19 +167,18 @@ def run_line(line, args):
     step("STEP 2: loading the pucks")
     beads = load_pucks(puck_files)
 
-    # STEP 3 - the nuclei of every section, and every section's tag
+    # STEP 3 - the nuclei of every section, and every section's adapters
     step("STEP 3: loading the nuclei")
-    nuclei, nuclei_log, tags = {}, {}, {}
-    for section, spatial_tag in sections.items():
-        nuclei[section], nuclei_log[section], probe_barcode = load_nuclei(section, barcode_files[section], args.barcode_length)
-        tags[section] = spatial_tag or probe_barcode
-        print(f"    tag {tags[section]} ({'spatial_tag in AuxFile' if spatial_tag else 'Flex probe barcode'})")
+    nuclei, nuclei_log, probe_barcodes = {}, {}, {}
+    for section in sections:
+        nuclei[section], nuclei_log[section], probe_barcodes[section] = load_nuclei(section, barcode_files[section], args.barcode_length)
+    adapters, tags, known_barcodes = section_adapters(sections, probe_barcodes, args.barcode_table)
 
     # STEP 4 - read the spatial FASTQs, filter, count
     step("STEP 4: reading the spatial reads")
     counts, cell_barcodes, bead_barcodes, read_log, library = count_spatial_reads(
-        list(zip(read1_files, read2_files)), beads, tags, args.cores)
-    library.update(line=name, gem_well=line["Link"], sb_index=line["sb_index"], tags=tags, read_filters=read_log,
+        list(zip(read1_files, read2_files)), beads, tags, args.cores, known_barcodes)
+    library.update(line=name, gem_well=line["Link"], sb_index=line["sb_index"], tags=tags, adapters=adapters, read_filters=read_log,
                    read1_files=[os.path.basename(f) for f in read1_files],
                    read2_files=[os.path.basename(f) for f in read2_files])
     os.makedirs(os.path.join(work, "results"), exist_ok=True)
@@ -202,7 +209,8 @@ def run_line(line, args):
 
         # STEP 7 - save
         step("STEP 7: saving")
-        log = {"line": name, "section": section, "tag": tags[section], "STEP 3 nuclei": nuclei_log[section],
+        log = {"line": name, "section": section, "tag": tags[section], "adapters": adapters[section],
+               "STEP 3 nuclei": nuclei_log[section],
                "STEP 4 reads (whole library)": read_log, "STEP 5 reads (this section)": umi_log,
                "STEP 6 placement": place_log}
         save_results(folder, coords, umis, nuclei[section], puck, log, nucleus_reads, spatial_qc)
@@ -246,10 +254,101 @@ def upload(local, destination):
 
 
 def read_auxfile(path):
-    """The Flex AuxFile: sample_id = the sections; spatial_tag (optional column, may be empty)."""
+    """The Flex AuxFile, one row per section (sample_id). Returns {section: {"adapter1", "adapter2"}}:
+      adapter1 = probe_barcode_ids          (well of adapter 1, on the RNA probes; what Cell Ranger uses)
+      adapter2 = spatial_probe_barcode_ids  (well or sequence of adapter 2, on the puck; may be empty)
+    Plan B if Cell Ranger ever refuses the extra column: write spatial_probe_barcode_ids=A-F04 inside
+    the description instead. (The old column name spatial_tag is still read.)"""
+    sections = {}
     with open(path, newline="") as f:
-        return {row["sample_id"].strip(): (row.get("spatial_tag") or "").strip().upper()
-                for row in csv.DictReader(f) if row["sample_id"].strip()}
+        for row in csv.DictReader(f):
+            row = {(k or "").strip(): (v or "").strip() for k, v in row.items()}
+            if not row.get("sample_id"):
+                continue
+            adapter2 = row.get("spatial_probe_barcode_ids") or row.get("spatial_tag") or ""
+            in_description = re.search(r"spatial_probe_barcode_ids\s*=\s*([A-Za-z0-9-]+)", row.get("description", ""))
+            if not adapter2 and in_description:
+                adapter2 = in_description.group(1)
+            sections[row["sample_id"]] = {"adapter1": row.get("probe_barcode_ids", "").upper(), "adapter2": adapter2.upper()}
+    return sections
+
+
+def reverse_complement(seq):
+    return seq.translate(str.maketrans("ACGTN", "TGCAN"))[::-1]
+
+
+def read_barcode_table(path):
+    """Flex barcode table, columns well,sequence (e.g. A-D04,ACCTGGTTGT). {} if there is no file."""
+    if not path or not os.path.exists(path):
+        return {}
+    with open(path, newline="") as f:
+        return {row["well"].strip().upper(): row["sequence"].strip().upper()
+                for row in csv.DictReader(f) if (row.get("well") or "").strip() and (row.get("sequence") or "").strip()}
+
+
+USED = "{}: adapter {} (tags the spatial reads)"
+ADAPTER1_NOT_USED = "{}: adapter 1, RNA probes (should not be in spatial reads)"
+
+
+def section_adapters(sections, probe_barcodes, table_path):
+    """STEP 3b. The two Flex adapters of every section, and which one tags its spatial reads.
+      adapter 1 = the Flex probe barcode on the RNA probes, read from the Cell Ranger barcodes
+                  (so it is always written the way it appears in the reads)
+      adapter 2 = spatial_probe_barcode_ids: a sequence, or a well looked up in the Flex barcode table
+    A section's spatial reads are recognised by its adapter 2, or by its adapter 1 if it has none
+    (one-adapter design, e.g. the pilot).
+    The table may list sequences the other way round (reverse complement) from how they appear in
+    the reads: this is checked on the adapter-1 wells, whose sequence we know from Cell Ranger, and
+    the whole table is turned around if needed.
+    Returns: adapters (for the logs), tags {section: sequence used} and known_barcodes {sequence:
+    label} = every barcode worth counting in the spatial reads (quality check, STEP 4)."""
+    table = read_barcode_table(table_path)
+    check = Counter()
+    for section, a in sections.items():
+        if a["adapter1"] in table and probe_barcodes[section]:
+            seq, probe = table[a["adapter1"]], probe_barcodes[section]
+            check["same" if seq == probe else "reverse complement" if reverse_complement(seq) == probe else "different"] += 1
+            if seq not in (probe, reverse_complement(probe)):
+                print(f"  WARNING: flex_barcodes.csv says {a['adapter1']} = {seq}, but Cell Ranger's barcodes of {section} end with {probe}")
+    if check["reverse complement"] > check["same"]:
+        table = {well: reverse_complement(seq) for well, seq in table.items()}
+        print("  the Flex barcode table is written as reverse complement of the reads: turned around")
+    elif not check and any(a["adapter2"] and set(a["adapter2"]) - set("ACGT") for a in sections.values()):
+        print("  WARNING: could not check the orientation of the Flex barcode table (no adapter-1 well of this "
+              "experiment is in it): its sequences are used as written")
+
+    adapters, tags, known = {}, {}, {}
+    for section, a in sections.items():
+        adapter1, value = probe_barcodes[section], a["adapter2"]
+        if not value:
+            adapter2 = ""
+        elif not set(value) - set("ACGT"):
+            adapter2 = value  # written as a sequence
+        elif value in table:
+            adapter2 = table[value]
+        else:
+            raise SystemExit(f"{section}: adapter 2 well {value} is not in the Flex barcode table ({table_path}). "
+                             "Add it to flex_barcodes.csv (and rebuild the image), or write its sequence in the AuxFile instead")
+        tags[section] = adapter2 or adapter1
+        adapters[section] = {"adapter 1 (RNA probes)": f"{a['adapter1']} {adapter1}".strip(),
+                             "adapter 2 (puck)": f"{value} {adapter2}" if value and value != adapter2 else adapter2 or "none",
+                             "tags the spatial reads": "adapter 2" if adapter2 else "adapter 1 (one-adapter design)"}
+        print(f"  {section}: adapter 1 (RNA) {adapters[section]['adapter 1 (RNA probes)']}, adapter 2 (puck) "
+              f"{adapters[section]['adapter 2 (puck)']} -> spatial reads recognised by {tags[section]} ({adapters[section]['tags the spatial reads']})")
+    if len(set(tags.values())) < len(tags):
+        raise SystemExit(f"Two sections have the same spatial tag, their spatial reads cannot be told apart: {tags}")
+    # barcodes counted in the spatial reads (quality check): the tags used, the adapters 1 that should
+    # not be there in the two-adapter design, and every other Flex barcode of the table
+    for section, a in sections.items():
+        known[tags[section]] = USED.format(section, 2 if a["adapter2"] else 1)
+    for section, a in sections.items():
+        if probe_barcodes[section] and probe_barcodes[section] not in known:
+            known[probe_barcodes[section]] = ADAPTER1_NOT_USED.format(section)
+    for well, seq in table.items():
+        known.setdefault(seq, f"{well} (Flex barcode not used in this experiment)")
+    if any(len(seq) != len(next(iter(tags.values()))) for seq in known):
+        known = {seq: label for seq, label in known.items() if len(seq) == len(next(iter(tags.values())))}
+    return adapters, tags, known
 
 
 # =====================================================================================
@@ -302,8 +401,10 @@ def load_nuclei(section, barcodes_file, barcode_length="auto"):
 # =====================================================================================
 # STEP 4 - spatial reads
 # =====================================================================================
-def count_spatial_reads(fastq_pairs, beads, tags, cores=1):
+def count_spatial_reads(fastq_pairs, beads, tags, cores=1, known_barcodes=None):
     """Read every read pair, keep the good ones, count reads per (section, cell barcode, UMI, bead).
+    tags = {section: the sequence that recognises its spatial reads (its adapter 2, or adapter 1)}.
+    known_barcodes = {sequence: label}: counted at the tag position, as a quality check.
     Returns counts (columns section, cell, umi, bead, reads: cell and bead are row numbers in the
     two returned barcode lists), the cell barcode list, the bead barcode list and the filter log."""
 
@@ -316,7 +417,11 @@ def count_spatial_reads(fastq_pairs, beads, tags, cores=1):
 
     # 4b. Where the section tag is in the bead read: the position where the tags are found most
     #     (as written, or reverse-complemented), in the first 100,000 reads
-    tag_start, tag_length, section_of_tag, tag_how, tag_fraction = find_tags(fastq_pairs[0][0 if bead_in_read1 else 1], tags)
+    known_barcodes = known_barcodes or {t: USED.format(s, "") for s, t in tags.items()}
+    tag_start, tag_length, section_of_tag, tag_how, tag_fraction = find_tags(fastq_pairs[0][0 if bead_in_read1 else 1], tags, known_barcodes)
+    label_of_barcode = {(reverse_complement(seq) if tag_how == "reverse complement" else seq): label
+                        for seq, label in known_barcodes.items()}  # as it is in the reads
+    label_of_section = {section: label_of_barcode[seq] for seq, section in section_of_tag.items()}
     min_read2_length = max(layout["min_length"], tag_start + tag_length)
 
     # 4c. What counts as a good UP site / bad UMI (1 mismatch allowed per 6 bases of UP)
@@ -325,25 +430,33 @@ def count_spatial_reads(fastq_pairs, beads, tags, cores=1):
     umi_bad = set().union(*(within_mismatches(base * UMI_LENGTH, 2) for base in "ACGT"))
     bead_number = {barcode: i for i, barcode in enumerate(sorted(set(beads["barcode"])))}
 
-    # 4d. Go through all reads. Each lane (R1/R2 file pair) is read by its own process, in parallel.
+    # 4d. Go through all reads, in parallel. Each lane (R1/R2 file pair) is read by its own process.
+    #     With fewer lanes than cores (e.g. NextSeq: 1 lane), each lane is also split into parts:
+    #     part k of n = read pairs k, k+n, k+2n, ... Every process unzips the whole lane but only
+    #     checks its own reads (the checking is the slow part), so n processes are ~n times faster.
     global READ_SETUP  # what every process needs; shared with them by fork (not copied up front)
     READ_SETUP = dict(bead_in_read1=bead_in_read1, layout=layout, part1=part1, part2=part2, up_ok=up_ok,
                       up_all_g=up_all_g, umi_bad=umi_bad, bead_number=bead_number, tag_start=tag_start,
                       tag_length=tag_length, section_of_tag=section_of_tag, min_read2_length=min_read2_length,
-                      section_code={s: i for i, s in enumerate(tags)})
-    processes = max(1, min(cores, len(fastq_pairs)))
-    print(f"  reading {len(fastq_pairs)} lane(s) with {processes} process(es)", flush=True)
+                      section_code={s: i for i, s in enumerate(tags)}, label_of_barcode=label_of_barcode,
+                      label_of_section=label_of_section)
+    parts = max(1, cores // len(fastq_pairs))
+    jobs = [(pair, part, parts) for pair in fastq_pairs for part in range(parts)]
+    processes = max(1, min(cores, len(jobs)))
+    print(f"  reading {len(fastq_pairs)} lane(s), {parts} part(s) each, with {processes} process(es)", flush=True)
     if processes == 1:
-        lanes = [read_one_lane(pair) for pair in fastq_pairs]
+        lanes = [read_one_lane(job) for job in jobs]
     else:
         with get_context("fork").Pool(processes) as pool:
-            lanes = pool.map(read_one_lane, fastq_pairs, chunksize=1)
+            lanes = pool.map(read_one_lane, jobs, chunksize=1)
 
     # 4e. Put the lanes together: one cell numbering, add up the reads of the same (section, cell, UMI, bead)
     log, match, fuzzy_position = Counter(), {"UP site": Counter(), "bead barcode": Counter(), "section tag": Counter()}, Counter()
+    barcodes_seen = Counter()
     cell_number, tables = {}, []
-    for lane_log, lane_match, lane_fuzzy, lane_cells, lane_counts in lanes:
+    for lane_log, lane_match, lane_fuzzy, lane_barcodes, lane_cells, lane_counts in lanes:
         log.update(lane_log)
+        barcodes_seen.update(lane_barcodes)
         fuzzy_position.update(lane_fuzzy)
         for part in match:
             match[part].update(lane_match[part])
@@ -357,6 +470,10 @@ def count_spatial_reads(fastq_pairs, beads, tags, cores=1):
     log["reads per section"] = {s: log["reads per section"].get(s, 0) for s in tags}
     print(f"  {log['reads']:,} reads, {log['reads kept']:,} kept: " +
           ", ".join(f"{s} {n:,}" for s, n in log["reads per section"].items()))
+    total = max(sum(barcodes_seen.values()), 1)
+    print("  Flex barcodes at the tag position (reads with an UP site and a bead):")
+    for label, n in barcodes_seen.most_common():
+        print(f"    {100 * n / total:6.2f}%  {n:>12,}  {label}")
 
     # 4f. Library numbers for the summary PDF
     reads_per_umi = counts["reads"].value_counts().sort_index()  # how many (cell, UMI, bead) have 1, 2, ... reads
@@ -366,6 +483,9 @@ def count_spatial_reads(fastq_pairs, beads, tags, cores=1):
         "tag position (1-based)": f"{tag_start + 1}-{tag_start + tag_length}",
         "tag orientation": tag_how, "reads with a tag (first 100,000)": round(tag_fraction, 4),
         "matching (reads)": {k: dict(v) for k, v in match.items()},
+        # quality check of the adapters: which known Flex barcode each read carries (reads with an
+        # UP site and a bead). Two-adapter design: almost all should be the sections' adapters 2.
+        "barcodes at the tag position (reads)": dict(barcodes_seen.most_common()),
         "bead barcode mismatch position (reads)": {int(k) + 1: v for k, v in sorted(fuzzy_position.items())},
         "reads per UMI": {int(k): int(v) for k, v in reads_per_umi.items()},
         "sequencing saturation": round(1 - len(counts) / max(int(counts["reads"].sum()), 1), 4),
@@ -378,21 +498,24 @@ def count_spatial_reads(fastq_pairs, beads, tags, cores=1):
     return counts, list(cell_number), list(bead_number), log, library
 
 
-def read_one_lane(fastq_pair):
-    """STEP 4d for one lane: every read pair through the 5 filters. Returns the filter log, the
-    matching counts, the bead-barcode mismatch positions, the lane's cell barcodes, and the reads
-    kept, counted per (section, cell, UMI, bead) (section and cell as numbers)."""
+def read_one_lane(job):
+    """STEP 4d for one lane (or one part of a lane: job = (R1/R2 pair, part, number of parts)): every read pair through the 5 filters. Returns the filter log, the
+    matching counts, the bead-barcode mismatch positions, the known Flex barcodes seen at the tag
+    position, the lane's cell barcodes, and the reads kept, counted per (section, cell, UMI, bead)
+    (section and cell as numbers)."""
     r = READ_SETUP
+    fastq_pair, part, parts = job
     layout, up_start, up_end = r["layout"], r["layout"]["up"][0], r["layout"]["up"][1]
     read1_file, read2_file = fastq_pair[::-1] if r["bead_in_read1"] else fastq_pair
-    print(f"  reading {os.path.basename(read1_file)}", flush=True)
+    print(f"  reading {os.path.basename(read1_file)}" + (f" (part {part + 1} of {parts})" if parts > 1 else ""), flush=True)
     log = Counter()
     match = {"UP site": Counter(), "bead barcode": Counter(), "section tag": Counter()}
     fuzzy_position = Counter()  # where the 1 mismatch is, for beads found with 1 mismatch
+    barcodes_seen = Counter()   # which known Flex barcode is at the tag position (quality check)
     cell_number = {}
     kept, tables = [], []
     columns = ["section", "cell", "umi", "bead"]
-    for read1, read2 in zip(fastq_sequences(read1_file), fastq_sequences(read2_file)):
+    for read1, read2 in itertools.islice(zip(fastq_sequences(read1_file), fastq_sequences(read2_file)), part, None, parts):
         log["reads"] += 1
         # filter 1: long enough?
         if len(read1) < CELL_BARCODE_LENGTH + UMI_LENGTH or len(read2) < r["min_read2_length"]:
@@ -419,12 +542,16 @@ def read_one_lane(fastq_pair):
         if bead is None:
             log["removed: no bead / ambiguous bead"] += 1
             continue
-        # filter 5: section tag (exact or 1 mismatch to one section's tag)
-        section, how, _ = find_match(read2[r["tag_start"]:r["tag_start"] + r["tag_length"]], r["section_of_tag"])
+        # filter 5: section tag = the section's adapter 2 (or adapter 1 if it has none), exact or
+        # 1 mismatch to one section's tag. Reads with another barcode (e.g. an adapter 1) are only counted.
+        tag = read2[r["tag_start"]:r["tag_start"] + r["tag_length"]]
+        section, how, _ = find_match(tag, r["section_of_tag"])
         match["section tag"][how] += 1
         if section is None:
+            barcodes_seen[find_match(tag, r["label_of_barcode"])[0] or "no known Flex barcode"] += 1
             log["removed: no section tag"] += 1
             continue
+        barcodes_seen[r["label_of_section"][section]] += 1
         # keep it
         cell = cell_number.setdefault(read1[:CELL_BARCODE_LENGTH], len(cell_number))
         kept.append((r["section_code"][section], cell, umi_to_number(umi), bead))
@@ -433,7 +560,7 @@ def read_one_lane(fastq_pair):
             kept = []
     tables.append(pd.DataFrame(kept, columns=columns).value_counts().rename("reads").reset_index())
     counts = pd.concat(tables).groupby(columns, as_index=False)["reads"].sum()
-    return log, match, fuzzy_position, list(cell_number), counts
+    return log, match, fuzzy_position, barcodes_seen, list(cell_number), counts
 
 
 def detect_layout(fastq_pairs):
@@ -451,22 +578,33 @@ def detect_layout(fastq_pairs):
     return bead_in_read1, max(BEAD_TYPES, key=lambda t: hits[t])
 
 
-def find_tags(bead_read_file, tags):
-    """Find where the section tags sit in the bead read. Returns (start, length, {tag as read: section})."""
+def find_tags(bead_read_file, tags, known_barcodes=None):
+    """Find where the section tags sit in the bead read: the position (and orientation) where they
+    are found most, in the first 100,000 reads. Returns (start, length, {tag as read: section},
+    orientation, fraction of reads with a tag). If the tags are (almost) not there, says which
+    known Flex barcodes ARE in the reads, to help find a wrong well in the AuxFile."""
     if len({len(t) for t in tags.values()}) != 1 or not all(tags.values()):
-        raise SystemExit(f"Every section needs a tag, all of the same length: {tags} (AuxFile column spatial_tag)")
+        raise SystemExit(f"Every section needs a tag, all of the same length: {tags} (AuxFile column spatial_probe_barcode_ids)")
     length = len(next(iter(tags.values())))
-    reverse = str.maketrans("ACGT", "TGCA")
-    options = {"as written": {t: s for s, t in tags.items()},
-               "reverse complement": {t.translate(reverse)[::-1]: s for s, t in tags.items()}}
     reads = list(fastq_sequences(bead_read_file, max_reads=100_000))
-    best = max(((sum(r[p:p + length] in found for r in reads), p, how)
-                for how, found in options.items() for p in range(max(map(len, reads)) - length + 1)))
-    hits, start, how = best
+
+    def best_place(table):
+        options = {"as written": table, "reverse complement": {reverse_complement(t): v for t, v in table.items()}}
+        hits, start, how = max(((sum(r[p:p + length] in found for r in reads), p, how)
+                                for how, found in options.items() for p in range(max(map(len, reads)) - length + 1)))
+        return hits, start, how, options[how]
+
+    hits, start, how, section_of_tag = best_place({t: s for s, t in tags.items()})
     print(f"  section tags found at read bases {start + 1}-{start + length} ({how}) in {100 * hits / len(reads):.1f}% of reads")
     if hits < 0.1 * len(reads):
-        raise SystemExit(f"The section tags {tags} are in less than 10% of the spatial reads: check spatial_tag in the AuxFile")
-    return start, length, options[how], how, hits / len(reads)
+        message = f"The section tags {tags} are in less than 10% of the spatial reads."
+        if known_barcodes:
+            _, p, _, found = best_place(known_barcodes)
+            seen = Counter(found[r[p:p + length]] for r in reads if r[p:p + length] in found)
+            message += (f" Known Flex barcodes at read bases {p + 1}-{p + length}: " +
+                        "; ".join(f"{label} {100 * n / len(reads):.1f}%" for label, n in seen.most_common(5)))
+        raise SystemExit(message + " -> check probe_barcode_ids / spatial_probe_barcode_ids in the AuxFile")
+    return start, length, section_of_tag, how, hits / len(reads)
 
 
 def find_match(barcode, table):
@@ -513,11 +651,7 @@ def umi_to_number(umi):
 def fastq_sequences(path, max_reads=None):
     """The sequence of every read in a .fastq.gz (line 2 of every 4)."""
     process = subprocess.Popen([shutil.which("pigz") or "gzip", "-dc", path], stdout=subprocess.PIPE, text=True)
-    for n, row in enumerate(process.stdout):
-        if n % 4 == 1:
-            yield row.rstrip()
-            if max_reads and n // 4 + 1 >= max_reads:
-                break
+    yield from map(str.rstrip, itertools.islice(process.stdout, 1, 4 * max_reads if max_reads else None, 4))
     process.kill()
     process.wait()
 

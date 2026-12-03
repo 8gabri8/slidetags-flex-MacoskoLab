@@ -22,6 +22,7 @@ import pandas as pd
 def main(sim):
     truth = pd.read_csv(os.path.join(sim, "truth.csv"))
     sheet = pd.read_csv(os.path.join(sim, "sample_sheet.csv"))
+    design = json.load(open(os.path.join(sim, "design.json")))
     ok = True
     for _, line in sheet.dropna(subset=["sb_index"]).iterrows():
         for res in sorted(glob.glob(os.path.join(sim, "results", f"{line.Link}_{line.sb_index}", "*", ""))):
@@ -36,6 +37,10 @@ def main(sim):
             shared_cross = m["gem_barcode"].isin(other)
             shared_same = m["gem_barcode"].duplicated(keep=False)
             log = json.load(open(os.path.join(res, "log.json")))
+            library = json.load(open(os.path.join(os.path.dirname(os.path.dirname(res)), "library.json")))
+            seen = library["barcodes at the tag position (reads)"]
+            share = {label: n / sum(seen.values()) for label, n in seen.items()}
+            adapter1 = share.get(f"{sec}: adapter 1, RNA probes (should not be in spatial reads)", 0)
             r = dict(
                 normal_placed=f"{(placed & normal).sum()}/{normal.sum()}",
                 median_error=round(float(err[placed & normal].median()), 2),
@@ -45,12 +50,13 @@ def main(sim):
                 low_placed=int((placed & low).sum()),
                 cross_shared_ok=f"{int((placed & shared_cross & (err < 30)).sum())}/{int(shared_cross.sum())}",
                 same_shared_left_out=bool(m.loc[shared_same, "placed"].isna().all()),
-                tag=log["tag"],
+                tag=log["tag"], adapter1_in_spatial_pct=round(100 * adapter1, 2),
                 reads_wrong_puck=log["STEP 5 reads (this section)"]["removed: bead not on this section's puck"],
             )
             checks = [(placed & normal).sum() / normal.sum() > 0.95, r["median_error"] < 10, r["max_error"] < 40,
                       r["doublet_score"] < 0.8, r["normal_score"] > 0.95, (m.loc[normal, "score"] < 0.5).sum() == 0,
-                      r["low_placed"] == 0, r["same_shared_left_out"],
+                      r["low_placed"] == 0, r["same_shared_left_out"], log["tag"] == design["tags"][sec],
+                      (adapter1 == 0) if design["one_adapter"] else (0.005 < adapter1 < 0.03),
                       int((placed & shared_cross & (err < 30)).sum()) == int(shared_cross.sum())]
             ok &= all(checks)
             print(f"{'PASS' if all(checks) else 'FAIL'} {line.Link}_{line.sb_index} {sec}: {r}")

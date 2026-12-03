@@ -1,5 +1,6 @@
 FLEX + SLIDE-TAGS: RECIPE FOR A NEW DATASET
 ===========================================
+(The full explanation, wet lab included, is in WORKFLOW.md.)
 
 Two Terra workflows, run one after the other, from the same sample sheet:
   1. cellranger_workflow (Cumulus)  ->  Cell Ranger results (RNA)
@@ -37,16 +38,21 @@ Pucks in another bucket: that bucket must give read access to your Terra proxy g
 
 2. THE FLEX SAMPLE FILE (one row per section = sample = puck)
 -------------------------------------------------------------
-sample_id,probe_barcode_ids,emptydrops_minimum_umis,description
-brain_section1,A-D04,100,coronal section 1 - regular puck
-brain_section2,A-E04,100,coronal section 2 - pre-hybridised puck
+Two adapters per section (from now on): adapter 1 on the RNA probes, adapter 2 pre-loaded on the puck.
+
+sample_id,probe_barcode_ids,spatial_probe_barcode_ids,emptydrops_minimum_umis,description
+brain_section1,A-D04,A-F04,100,coronal section 1 - fresh frozen + PFA
+brain_section2,A-E04,A-G04,100,coronal section 2 - fresh frozen + PFA
 
 - sample_id: the section name, used everywhere (pucks column, output folders).
-- probe_barcode_ids: the Flex barcode used on that section.
-- Only if the adapter tag of a section is NOT its Flex probe barcode: add a column spatial_tag
-  with the tag sequence (leave it empty for the others). If Cell Ranger refuses the extra
-  column, give Cell Ranger a copy without it.
-
+- probe_barcode_ids: adapter 1, the Flex barcode on the RNA probes. Cell Ranger uses this one.
+- spatial_probe_barcode_ids: adapter 2, the Flex barcode pre-loaded on the puck. Slide-tags uses it
+  to know which section a spatial read comes from. Write the well (A-F04: it must be in
+  flex_barcodes.csv in the GitHub repository) or the 10-base sequence.
+- One adapter only (like the pilot): leave the column empty, or leave it out.
+- Adapter 2 must differ between sections, and should not be any section's adapter 1.
+- If Cell Ranger refuses the extra column: remove it and write it in the description instead,
+  e.g.  coronal section 1 spatial_probe_barcode_ids=A-F04
 
 3. THE SAMPLE SHEET (one line per spatial library)
 --------------------------------------------------
@@ -57,12 +63,13 @@ brain_GEMwell1,SI-TS-G1,GRCm39-2024-A,gs://.../fastqs/<run>,gs://.../<experiment
 brain_GEMwell2,SI-TS-G2,GRCm39-2024-A,(same),(same),flex-v2,auto,SI-TT-A7,(same),(same),(same)
 
   Link                   GEM well name (one per GEM well)
-  Sample                 GEX library index (SI-TS-..)
+  Sample                 start of the GEX FASTQ names (usually the index, SI-TS-..; e.g. FFPEv3_GEX)
   Reference              GRCm39-2024-A (mouse) / GRCh38-2024-A (human)
   Flowcell               the FASTQ folder
   AuxFile                the Flex sample file (step 2)
   DataType / Chemistry   flex-v2 / auto
-  sb_index               spatial library index (SI-TT-..); empty = this GEM well has no spatial library
+  sb_index               start of the spatial FASTQ names (usually the index, SI-TT-..; e.g. FFPEv3_spatial
+                         for FFPEv3_spatial_S2_L001_R1_001.fastq.gz); empty = no spatial library
   pucks                  section=Puck.csv for every section, separated by ;
   cellranger_output_dir  = the Cumulus output_directory (same on every line)
   slidetags_output_dir   where Slide-tags writes (same on every line)
@@ -100,7 +107,9 @@ b. Terra > Workflows > cellranger_workflow > Inputs > upload json > Save > Run a
 c. Terra > Workflows > slidetags_flex > Inputs > upload json > Save > Run analysis > Launch.
    Job History: list_lines, then one run_line per line, then one summarize per section.
 d. Results, in slidetags_output_dir:
-     summary/<section>/<section>_summary.pdf   the report (look at this first)
+     summary/<section>/<section>_summary.pdf   the report (look at this first; page 6 shows which
+                                               Flex barcodes the spatial reads carry: should be the
+                                               adapters 2, adapter 1 ~0%)
      summary/<section>/coords.csv              every nucleus: position, score, status, RNA cluster, UMAP
      summary/<section>/files.csv               paths of all files of the section (Cell Ranger matrices,
                                                spatial results, puck, FASTQs)
@@ -114,6 +123,7 @@ CHECKLIST BEFORE LAUNCHING
 [ ] Spatial FASTQs directly in the Flowcell folder:
       gcloud storage ls "gs://<bucket>/fastqs/<run>/SI-TT-A6_*"
 [ ] Every sample_id of the Flex sample file has a puck in "pucks", with the same spelling.
+[ ] Adapter 2 wells are in flex_barcodes.csv (or written as sequences).
 [ ] cellranger_output_dir (sheet) = cellranger_workflow.output_directory (JSON).
 [ ] input_csv_file (JSON) points to the sheet you uploaded.
 [ ] The CSV is comma-separated (open it in a text editor to check).

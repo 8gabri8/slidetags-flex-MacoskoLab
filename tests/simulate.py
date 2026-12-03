@@ -8,15 +8,22 @@ Design (like the real pilot): 2 sections, each on its own puck, Flex-barcoded, p
     so 2 sample-sheet lines for GEM well 1). GEM well 2: R1/R2 swapped.
   * Cell Ranger multi-like outputs, laid out like Cumulus (<output_directory>/<Link>/per_sample_outs/
     <section>/sample_filtered_feature_bc_matrix/) with 26-base barcodes (16 GEM + 10 probe barcode) + "-1".
-  * the section tag in spatial read 2, as in the real reads: section 1 = its probe barcode,
-    section 2 = a custom tag given in the AuxFile column spatial_tag
+  * the section tag in spatial read 2, as in the real reads. Two-adapter design (default): each
+    section's spatial reads carry its adapter 2 (section 1: a well looked up in a Flex barcode table
+    written as reverse complement, to test that it is turned around; section 2: a sequence written
+    in the AuxFile), plus 1.5% of reads with the section's adapter 1 and 0.5% with an unused Flex
+    barcode (should only be counted). --one-adapter: the spatial reads carry adapter 1 (the probe
+    barcode) and the AuxFile has no spatial_probe_barcode_ids column (like the pilot).
   * the pucks, both named Puck.csv in different folders (as on the lab bucket)
 plus truth.csv (true position of every nucleus), the Flex AuxFile, and sample_sheet.csv in Cumulus
 format (one line per spatial library) with the slide-tags columns added. A third GEM well has Cell
 Ranger results but no spatial library (empty sb_index): its nuclei are "RNA only" in the summaries.
 
-Usage: python tests/simulate.py OUTDIR
+Usage: python tests/simulate.py OUTDIR [--one-adapter]
+then:  python slidetags_flex.py OUTDIR/sample_sheet.csv --barcode-table OUTDIR/flex_barcodes.csv
+       python tests/check_results.py OUTDIR
 """
+import json
 import gzip
 import os
 import sys
@@ -28,10 +35,17 @@ rng = np.random.default_rng(42)
 B = np.array(list("ACGT"))
 UP2 = "CTGTTTCCTG"  # V15 bead: [15-base barcode][UP2][9 bases]
 PROBE_BARCODE = {"brain_section1": "ACCTGGTTGT", "brain_section2": "AGCGAACCCT"}  # Flex probe barcodes (A-D04, A-E04)
-# Section tag in the spatial reads: section 1 uses its probe barcode (AuxFile spatial_tag empty),
-# section 2 a custom sequence (given in the AuxFile spatial_tag column)
-SPATIAL_TAG = {"brain_section1": "ACCTGGTTGT", "brain_section2": "TTGCAGGACA"}
+ADAPTER2 = {"brain_section1": "TGGTCAACGA", "brain_section2": "CAGTTCGATC"}  # pre-loaded on the pucks
+UNUSED = "GTACCATGCA"  # a Flex barcode of the table that is not used in the experiment
+ONE_ADAPTER = "--one-adapter" in sys.argv
+# Section tag in the spatial reads: adapter 2, or adapter 1 (= probe barcode) in the one-adapter design
+SPATIAL_TAG = PROBE_BARCODE if ONE_ADAPTER else ADAPTER2
+SECTION_OF_TAG = {t: s for s, t in SPATIAL_TAG.items()}
 ADAPTER_LEFT, ADAPTER_RIGHT = "CCCATATAAGAAAACCTGAATACGCGGTT", "CGGTCCTAGCAA"  # around the tag (real reads)
+
+
+def reverse_complement(seq):
+    return seq.translate(str.maketrans("ACGT", "TGCA"))[::-1]
 
 
 def rand_seq(n, k):
@@ -91,7 +105,7 @@ def make_puck(n=25_000, size=2000.0):
     return df
 
 
-def main(out):
+def main(out):  # noqa: C901
     os.makedirs(out, exist_ok=True)
     sections = list(PROBE_BARCODE)
 
@@ -182,6 +196,10 @@ def main(out):
                 tag = mutate(tag)  # 1 error: still assigned
             elif rng.random() < 0.01:
                 tag = rand_seq(1, 10)[0]  # unreadable tag: removed
+            elif not ONE_ADAPTER and rng.random() < 0.015:
+                tag = PROBE_BARCODE[SECTION_OF_TAG[tag]]  # adapter 1 in a spatial read: counted, removed
+            elif not ONE_ADAPTER and rng.random() < 0.005:
+                tag = UNUSED  # a Flex barcode not used in the experiment: counted, removed
             up = UP2 if rng.random() > 0.02 else "ACGTACGTAC"
             r1s.append(cb + umi)
             r2s.append(sb + up + rand_seq(1, 9)[0] + ADAPTER_LEFT + tag + ADAPTER_RIGHT)
@@ -225,13 +243,23 @@ def main(out):
                       slidetags_output_dir=os.path.join(out, "results")))
 
     with open(os.path.join(out, "flex_samples.csv"), "w") as f:  # the Flex AuxFile (as for Cumulus)
-        f.write("sample_id,probe_barcode_ids,description,emptydrops_minimum_umis,spatial_tag\n"
-                "brain_section1,A-D04,coronal_section_1 - regular (regular puck),100,\n"
-                f"brain_section2,A-E04,coronal_section_2 - preloaded_puck,100,{SPATIAL_TAG['brain_section2']}\n")
+        if ONE_ADAPTER:
+            f.write("sample_id,probe_barcode_ids,emptydrops_minimum_umis,description\n"
+                    "brain_section1,A-D04,100,coronal_section_1\nbrain_section2,A-E04,100,coronal_section_2\n")
+        else:
+            f.write("sample_id,probe_barcode_ids,spatial_probe_barcode_ids,emptydrops_minimum_umis,description\n"
+                    "brain_section1,A-D04,B-A01,100,coronal_section_1\n"
+                    f"brain_section2,A-E04,{ADAPTER2['brain_section2']},100,coronal_section_2\n")
+    with open(os.path.join(out, "flex_barcodes.csv"), "w") as f:  # written as reverse complement on purpose
+        f.write("well,sequence\n" + "".join(f"{w},{reverse_complement(s)}\n" for w, s in [
+            ("A-D04", PROBE_BARCODE["brain_section1"]), ("A-E04", PROBE_BARCODE["brain_section2"]),
+            ("B-A01", ADAPTER2["brain_section1"]), ("B-A02", UNUSED)]))
+    with open(os.path.join(out, "design.json"), "w") as f:
+        json.dump({"tags": SPATIAL_TAG, "one_adapter": ONE_ADAPTER}, f)
     pd.concat(truth).to_csv(os.path.join(out, "truth.csv"), index=False)
     pd.DataFrame(sheet).to_csv(os.path.join(out, "sample_sheet.csv"), index=False)
     print(f"Wrote {out}/sample_sheet.csv and truth.csv")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main([a for a in sys.argv[1:] if not a.startswith('--')][0])

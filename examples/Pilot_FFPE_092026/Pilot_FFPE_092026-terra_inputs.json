@@ -14,7 +14,7 @@
   "cellranger_workflow.preemptible": 2,
   "cellranger_workflow.docker_registry": "quay.io/cumulus",
 
-  "slidetags_flex.docker": "8gabri8/slidetags-flex:v2.0.0",
+  "slidetags_flex.docker": "8gabri8/slidetags-flex:v4.1.0",
   "slidetags_flex.only_summarize": false,
   "slidetags_flex.barcode_length": "auto",
   "slidetags_flex.knn": 36,

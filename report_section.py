@@ -153,6 +153,16 @@ def violin(ax, groups, labels):
     ax.set_xticks(range(1, len(keep) + 1), [str(l) for _, l in keep])
 
 
+def adapter_text(lib, section):
+    """'1: A-D04 ACCTGGTTGT (RNA) | 2: A-F04 ... (puck, tags spatial reads)'"""
+    a = lib["library"].get("adapters", {}).get(section)
+    if not a:  # results made before the two-adapter version
+        return f"tag {lib['library']['tags'][section]}"
+    if a["tags the spatial reads"] == "adapter 2":
+        return f"1: {a['adapter 1 (RNA probes)']} (RNA)  |  2: {a['adapter 2 (puck)']} (puck, tags spatial reads)"
+    return f"1: {a['adapter 1 (RNA probes)']} (RNA + spatial reads, one adapter)"
+
+
 def lines_of(m):
     return [f"{lib['gem_well']} / {lib['sb_index']}" for lib in m["libraries"]]
 
@@ -164,11 +174,11 @@ def overview(m, fig):
     c, s = m["coords"], spatial(m)
     title(fig, f"Slide-tags summary: {m['section']}")
     placed = int(c["placed"].sum())
-    tags = sorted({lib["library"]["tags"][m["section"]] for lib in m["libraries"]})
+    tags = sorted({adapter_text(lib, m["section"]) for lib in m["libraries"]})
     min_pts = s.groupby("gem_well")["min_pts"].first().to_dict() if len(s) else {}
     rows = [["Section (sample)", m["section"]],
             ["Puck", os.path.basename(os.path.dirname(os.path.dirname(m["puck_path"]))) + "/…/" + os.path.basename(m["puck_path"]) if m["puck_path"] else "none"],
-            ["Section tag", ", ".join(tags) or "-"],
+            ["Adapters (Flex barcodes)", "; ".join(tags) or "-"],
             ["GEM wells", ", ".join(m["gem_wells"])],
             ["Spatial libraries", ", ".join(lines_of(m)) or "none"],
             ["Nuclei (Cell Ranger)", len(c)],
@@ -311,7 +321,8 @@ def spatial_metrics(m, fig, lib):
         ["Puck file", os.path.basename(m["puck_path"])], ["Beads total", m["beads_in_file"]],
         ["Beads removed (N / degenerate)", m["beads_in_file"] - len(p)],
         ["Diameter", f"{max(np.ptp(p['x']), np.ptp(p['y'])):,.0f}"],
-        ["Section tag", f"{L['tags'][m['section']]} (read bases {L['tag position (1-based)']}, {L['tag orientation']})"]],
+        ["Section tag", f"{L['tags'][m['section']]} (read bases {L['tag position (1-based)']}, {L['tag orientation']})"],
+        ["Tag is", L.get("adapters", {}).get(m["section"], {}).get("tags the spatial reads", "adapter 1")]],
         None, "Puck information", col_widths=[0.45, 0.55])
 
     def pct(d):
@@ -335,7 +346,13 @@ def spatial_metrics(m, fig, lib):
            xlim=(0.5, length + 0.5), xticks=range(1, length + 1))
     files = list(zip(L["read1_files"], L["read2_files"]))
     rows = [[a, b] for a, b in files[:6]] + ([[f"({len(files) - 6} more)", ""]] if len(files) > 6 else [])
-    table(fig.add_axes([0.15, 0.03, 0.7, 0.2]), rows, ["R1s", "R2s"], "Spatial library FASTQs")
+    table(fig.add_axes([0.03, 0.03, 0.44, 0.2]), rows, ["R1s", "R2s"], "Spatial library FASTQs", font=5.5)
+    seen = L.get("barcodes at the tag position (reads)", {})
+    total = max(sum(seen.values()), 1)
+    rows = [[label, f"{100 * n / total:.2f}%"] for label, n in list(seen.items())[:8]]
+    if rows:  # which Flex barcode the spatial reads carry (reads with an UP site and a bead)
+        table(fig.add_axes([0.52, 0.03, 0.45, 0.2]), rows, ["barcode at the tag position", "% reads"],
+              "Flex barcodes in the spatial reads (should be the adapters 2)", font=6, col_widths=[0.8, 0.2])
 
 
 def spatial_counts(m, fig):

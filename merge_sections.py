@@ -311,8 +311,16 @@ def qc_table(merged, libraries, gem_wells):
         for lib in mine:
             log, coords = lib["log"], lib["coords"]
             step5 = log["STEP 5 reads (this section)"]
+            adapters = log.get("adapters", {})  # missing in results made before the two-adapter version
+            two_adapters = adapters.get("tags the spatial reads") == "adapter 2"
+            seen = lib["library"].get("barcodes at the tag position (reads)", {})
             rows.append({**base, "spatial library": lib["sb_index"],
+                         "spatial reads recognised by": adapters.get("tags the spatial reads", "adapter 1").split(" (")[0],
                          "spatial reads (library)": lib["library"]["read_filters"]["reads"],
+                         # two-adapter design: the RNA adapter should not be in the spatial library
+                         "% reads with its adapter 1 (should be ~0)":
+                             round(100 * seen.get(core.ADAPTER1_NOT_USED.format(log["section"]), 0) / max(sum(seen.values()), 1), 2)
+                             if two_adapters and seen else np.nan,
                          "reads with this section's tag": step5["reads with this section's tag"],
                          "% of tagged reads in nuclei": round(100 * step5["reads used"] / max(step5["reads with this section's tag"], 1), 1),
                          "median spatial UMIs per nucleus": coords["umi"].median(),
